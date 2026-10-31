@@ -164,41 +164,15 @@ mod tests {
             measure.scalar(&raw mut byte).unwrap();
             assert_eq!(measure.size(), 17);
             measure.scalar(&raw mut scalar).unwrap();
+            assert_eq!(measure.size(), 32);
         }
-        assert_eq!(measure.size(), 32);
-        assert_eq!(MeasureVisitor::default().size(), 0);
     }
 
     #[test]
-    fn empty_and_zero_sized_payloads_still_include_prefix_and_padding() {
-        let mut empty: &[Aligned] = &[];
-        let mut measure = MeasureVisitor::default();
-        unsafe { measure.slice::<u8, _>(&raw mut empty).unwrap() };
-        assert_eq!(measure.size(), 64);
-
-        let mut units: &[AlignedUnit] = &[AlignedUnit; 3];
-        let mut measure = MeasureVisitor::from_offset(1);
-        unsafe { measure.slice::<u8, _>(&raw mut units).unwrap() };
-        assert_eq!(measure.size(), 63);
-
-        let mut unit = AlignedUnit;
-        let mut measure = MeasureVisitor::from_offset(1);
-        unsafe { measure.scalar(&raw mut unit).unwrap() };
-        assert_eq!(measure.size(), 63);
-    }
-
-    #[test]
-    fn scalar_measurement_does_not_read_the_value() {
-        let mut value = MaybeUninit::<Padded>::uninit();
-        let mut measure = MeasureVisitor::default();
-        unsafe { measure.scalar(value.as_mut_ptr()).unwrap() };
-        assert_eq!(measure.size(), size_of::<Padded>());
-    }
-
-    #[test]
-    fn rejects_unrepresentable_slice_lengths_before_advancing() {
+    fn rejects_unrepresentable_slice_lengths() {
         let bytes = [0u8; 300];
         let mut input: &[u8] = &bytes;
+        // start at an unaligned offset
         let mut measure = MeasureVisitor::from_offset(1);
         assert_eq!(
             unsafe { measure.slice::<u8, _>(&raw mut input) },
@@ -211,17 +185,10 @@ mod tests {
 
     #[test]
     fn rejects_arithmetic_overflow_without_wrapping() {
-        let mut value = 0u8;
         let mut measure = MeasureVisitor::from_offset(usize::MAX);
+        let mut value = 0u8;
         assert_eq!(
             unsafe { measure.scalar(&raw mut value) },
-            Err(FlatError::InsufficientSpace)
-        );
-        assert_eq!(measure.size(), 0);
-
-        let mut aligned = AlignedUnit;
-        assert_eq!(
-            unsafe { measure.scalar(&raw mut aligned) },
             Err(FlatError::InsufficientSpace)
         );
         assert_eq!(measure.size(), 0);

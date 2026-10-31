@@ -10,24 +10,6 @@ use flatly::{
     visitor::{FlatError, FlatVisitor},
 };
 
-#[test]
-fn mixed_operations_preserve_borrows_and_alignment() {
-    let mut commands = Vec::new();
-    for i in 0..12u8 {
-        let mut command = [i; 24];
-        command[0] = 0; // Append.
-        command[1] = i + 6; // 15 through 4096-byte payloads.
-        commands.extend(command);
-        harness::measure(&command);
-    }
-    for operation in [4, 5, 6, 4, 7, 0, 4] {
-        let mut command = [0; 24];
-        command[0] = operation; // Verify, skip, copy, reset, and append again.
-        commands.extend(command);
-    }
-    harness::vectors(&commands);
-}
-
 #[repr(align(256))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct AlignedUnit;
@@ -63,6 +45,24 @@ unsafe impl FlatColumnVecSchema for Schema {
         }
         // The scalar column is zero-byte but over-aligned; column 2 is unused.
     }
+}
+
+#[test]
+fn mixed_operations_preserve_borrows_and_alignment() {
+    let mut commands = Vec::new();
+    for i in 0..12u8 {
+        let mut command = [i; 24];
+        command[0] = 0; // Append.
+        command[1] = i + 6; // 15 through 4096-byte payloads.
+        commands.extend(command);
+        harness::measure(&command);
+    }
+    for operation in [4, 5, 6, 4, 7, 0, 4] {
+        let mut command = [0; 24];
+        command[0] = operation; // Verify, skip, copy, reset, and append again.
+        commands.extend(command);
+    }
+    harness::vectors(&commands);
 }
 
 #[test]

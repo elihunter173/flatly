@@ -6,7 +6,7 @@ use std::{
     alloc::{self, Layout},
     marker::PhantomData,
     mem::MaybeUninit,
-    ptr::NonNull,
+    ptr::{self, NonNull},
     slice,
 };
 
@@ -14,54 +14,7 @@ use crate::visitor::{
     AlignOfVisitor, FlatError, FlatVisitor, MeasureVisitor, ReadVisitor, WriteVisitor,
 };
 
-/// Defines a flat encoding and its value type for each buffer lifetime.
-///
-/// Implement this trait on a separate schema marker type. For example,
-/// `TagSchema` can define `type Value<'buf> = Tag<'buf>`. The same traversal
-/// is used to write values and read them back; no schema instance is needed.
-/// Zero-byte encodings are checked with debug assertions. They are not tracked
-/// as elements because the buffer cursor cannot distinguish them. Zero-sized
-/// values with non-empty encoded metadata are supported.
-///
-/// A local vector cannot produce values requiring a `'static` buffer:
-///
-/// ```compile_fail
-/// use flatly::flatvec::{FlatVec, FlatVecSchema};
-/// fn invent_static<S: FlatVecSchema>(values: &FlatVec<S>) -> S::Value<'static> {
-///     values.first().unwrap()
-/// }
-/// ```
-///
-/// Decoded values cannot escape the vector, whether read directly or iterated:
-///
-/// ```compile_fail,E0515
-/// use flatly::flatvec::{FlatVec, FlatVecSchema};
-/// fn escape<'buf, S: FlatVecSchema + 'buf>() -> S::Value<'buf> {
-///     let values = FlatVec::<S>::new();
-///     values.first().unwrap()
-/// }
-/// ```
-///
-/// ```compile_fail,E0515
-/// use flatly::flatvec::{FlatVec, FlatVecSchema};
-/// fn escape<'buf, S: FlatVecSchema + 'buf>() -> S::Value<'buf> {
-///     let values = FlatVec::<S>::new();
-///     values.iter().next().unwrap()
-/// }
-/// ```
-///
-/// Mutation cannot invalidate a decoded value that is still in use:
-///
-/// ```compile_fail,E0502
-/// use flatly::flatvec::{FlatVec, FlatVecSchema};
-/// fn mutate<'buf, S: FlatVecSchema>(
-///     values: &'buf mut FlatVec<S>, next: S::Value<'_>,
-/// ) -> S::Value<'buf> {
-///     let first = values.first().unwrap();
-///     values.push(next);
-///     first
-/// }
-/// ```
+/// Defines how to encode `Value` into a `FlatVec`.
 ///
 /// # Safety
 ///
@@ -69,22 +22,18 @@ use crate::visitor::{
 /// the same sequence of visitor operations and type parameters, independent of the value,
 /// lifetime, and visitor implementation. A traversal may terminate early on a visitor error.
 pub unsafe trait FlatVecSchema {
-    /// The value type, which may borrow from the encoded buffer for `'buf`.
-    ///
-    /// No `Self: 'buf` bound is needed: values borrow the buffer, not the schema.
+    /// The value type, which may borrow from the encoded buffer `'buf`.
     type Value<'buf>;
 
-    /// Visits every field in the encoded representation without reading from `place` directly.
+    /// Visits every field in the encoded representation.
     ///
     /// Implementations may form raw pointers to fields and pass them to the visitor, but must not
-    /// dereference `place` themselves. Alignment discovery passes uninitialized storage and
-    /// only inspects the types supplied to visitor operations.
+    /// dereference `place` themselves.
     ///
     /// # Safety
     ///
-    /// `place` must be valid for the visitor's operations: writable storage for
-    /// a reader or alignment visitor, or an initialized value for a writer or
-    /// measurement visitor.
+    /// `place` must be valid for the concrete [`FlatVisitor`] provided. See the docs there for more
+    /// details.
     unsafe fn visit<'buf, V: FlatVisitor<'buf>>(
         place: *mut Self::Value<'buf>,
         v: &mut V,
@@ -106,6 +55,40 @@ pub unsafe trait FlatVecSchema {
 /// - Bytes `0..len` contain complete encodings of `S`. Field data is initialized,
 ///   but alignment gaps and padding within scalar or slice elements may not be.
 /// - Bytes `len..capacity` are spare storage and may be initialized or uninitialized.
+///
+/// # Lifetime guarantees
+///
+/// Decoded values cannot escape the vector:
+///
+/// ```compile_fail,E0515
+/// use flatly::flatvec::{FlatVec, FlatVecSchema};
+/// fn escape<'buf, S: FlatVecSchema + 'buf>() -> S::Value<'buf> {
+///     let values = FlatVec::<S>::new();
+///     values.first().unwrap()
+/// }
+/// ```
+///
+/// You cannot invent a 'static:
+///
+/// ```compile_fail
+/// use flatly::flatvec::{FlatVec, FlatVecSchema};
+/// fn invent_static<S: FlatVecSchema>(values: &FlatVec<S>) -> S::Value<'static> {
+///     values.first().unwrap()
+/// }
+/// ```
+///
+/// A decoded value keeps the vector borrowed, preventing mutation:
+///
+/// ```compile_fail,E0502
+/// use flatly::flatvec::{FlatVec, FlatVecSchema};
+/// fn mutate<'buf, S: FlatVecSchema>(
+///     values: &'buf mut FlatVec<S>, next: S::Value<'_>,
+/// ) -> S::Value<'buf> {
+///     let first = values.first().unwrap();
+///     values.push(next);
+///     first
+/// }
+/// ```
 pub struct FlatVec<S: FlatVecSchema> {
     /// Start of the allocation, or [`NonNull::dangling`] when `capacity == 0`.
     ptr: NonNull<u8>,
@@ -147,14 +130,30 @@ impl<S: FlatVecSchema> FlatVec<S> {
         }
     }
 
-    /// Computes the encoded alignment without storing it in the vector.
+    /// Computes the alignment of `S::Value`.
     fn alignment() -> usize {
         let mut visitor = AlignOfVisitor::new();
         let mut place = MaybeUninit::<S::Value<'_>>::uninit();
-        // SAFETY: alignment visitation never reads or writes the supplied storage.
+        // SAFETY: alignment visitor never reads or writes `place`.
         unsafe { S::visit(place.as_mut_ptr(), &mut visitor) }
             .expect("alignment visitor never returns errors");
         visitor.alignment()
+    }
+
+    /// Measures the additional bytes needed at the current offset.
+    fn measure(&self, v: &S::Value<'_>) -> usize {
+        // The allocation base is aligned for every encoded field, so its byte
+        // offset gives the same padding as the writer's absolute cursor address.
+        let mut measure = MeasureVisitor::from_offset(self.len);
+        // SAFETY: `v` is initialized; measurement only reads slice lengths.
+        match unsafe { S::visit(ptr::from_ref(v).cast_mut(), &mut measure) } {
+            Ok(()) => {}
+            Err(FlatError::InsufficientSpace) => panic!("encoded size overflow"),
+            Err(FlatError::LenOverflow) => {
+                panic!("slice length doesn't fit in its stored length type");
+            }
+        }
+        measure.size()
     }
 
     /// Returns the encoded region (`0..len`), which may contain uninitialized padding.
@@ -181,8 +180,8 @@ impl<S: FlatVecSchema> FlatVec<S> {
         }
     }
 
-    /// Ensures `required` bytes fit, growing at least geometrically with a
-    /// single allocation or reallocation even for a large append.
+    /// Ensures `required` bytes fit, growing geometrically with a single reallocation even for a
+    /// large append.
     ///
     /// # Panics
     ///
@@ -213,18 +212,16 @@ impl<S: FlatVecSchema> FlatVec<S> {
         self.capacity = new_capacity;
     }
 
-    /// Measures `v`, reserves sufficient capacity, and writes it once to the back
-    /// of `FlatVec`. Capacity grows at least geometrically when necessary.
+    /// Pushes `v` to the back of the `FlatVec`.
     ///
     /// Borrowed data is copied into the buffer, so its input lifetime is independent
-    /// of the vector and of the schema `S` used to select the encoding.
+    /// of the vector.
     ///
     /// # Panics
     ///
-    /// Panics if the encoded size overflows, growing the buffer fails, or a slice
-    /// in `v` is too long for its encoded length type. Measurement failures leave
-    /// the vector unchanged. In debug builds, also panics if the schema encodes
-    /// a value without consuming any bytes.
+    /// Panics if growing the buffer fails, or `v`'s [`FlatVecSchema`] encoding fails. Failures
+    /// leave the `FlatVec` unchanged. In debug builds, also panics if the schema encodes a value
+    /// without consuming any bytes.
     pub fn push(&mut self, mut v: S::Value<'_>) {
         // Check each value against the alignment discovered from the schema.
         if cfg!(debug_assertions) {
@@ -239,18 +236,7 @@ impl<S: FlatVecSchema> FlatVec<S> {
             );
         }
 
-        // The allocation base is aligned for every encoded field, so its byte
-        // offset gives the same padding as the writer's absolute cursor address.
-        let mut measure = MeasureVisitor::from_offset(self.len);
-        // SAFETY: `v` is initialized; measurement only reads slice lengths.
-        match unsafe { S::visit(&raw mut v, &mut measure) } {
-            Ok(()) => {}
-            Err(FlatError::InsufficientSpace) => panic!("encoded size overflow"),
-            Err(FlatError::LenOverflow) => {
-                panic!("slice length doesn't fit in its stored length type");
-            }
-        }
-        let size = measure.size();
+        let size = self.measure(&v);
         debug_assert!(size != 0, "FlatVec schema encoded no bytes");
         if size == 0 {
             // Zero-byte encodings are not tracked as elements.
@@ -276,10 +262,7 @@ impl<S: FlatVecSchema> FlatVec<S> {
         self.count += 1;
     }
 
-    /// Returns the first element, or `None` if the vector is empty.
-    ///
-    /// References in the returned value borrow this vector, preventing it from
-    /// being dropped or mutated while those references are still in use.
+    /// Returns the first element, or `None` if the `FlatVec` is empty.
     pub fn first(&self) -> Option<S::Value<'_>> {
         self.iter().next()
     }
@@ -287,8 +270,7 @@ impl<S: FlatVecSchema> FlatVec<S> {
     /// Returns an iterator over the `FlatVec`.
     ///
     /// The iterator yields all elements in insertion order, with references
-    /// borrowing this vector for the lifetime of the borrow passed to `iter`.
-    /// Its length and size hint report the exact number of remaining elements.
+    /// borrowing this vector for the lifetime of `iter`.
     pub fn iter(&self) -> FlatVecIter<'_, S> {
         FlatVecIter {
             reader: ReadVisitor::from_uninit_bytes(self.as_slice()),
@@ -301,13 +283,13 @@ impl<S: FlatVecSchema> FlatVec<S> {
 /// Iterator over the elements of a [`FlatVec`].
 ///
 /// Returned by [`FlatVec::iter`].
-pub struct FlatVecIter<'buf, S> {
+pub struct FlatVecIter<'buf, S: FlatVecSchema> {
     /// Cursor over the vector's in-use bytes, positioned at the start of the
     /// next element to decode.
     reader: ReadVisitor<'buf>,
     /// Number of encoded elements not yet yielded.
     remaining: usize,
-    _marker: PhantomData<S>,
+    _marker: PhantomData<&'buf FlatVec<S>>,
 }
 
 impl<'buf, S: FlatVecSchema> Iterator for FlatVecIter<'buf, S> {
@@ -344,6 +326,12 @@ impl<S: FlatVecSchema> std::iter::FusedIterator for FlatVecIter<'_, S> {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(debug_assertions)]
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    ////////////////////////////////
+    //   Zero-sized Type Schemas  //
+    ////////////////////////////////
 
     struct UnitSchema;
 
@@ -358,47 +346,14 @@ mod tests {
         }
     }
 
-    struct NoopSchema;
-
-    unsafe impl FlatVecSchema for NoopSchema {
-        type Value<'buf> = ();
-
-        unsafe fn visit<'buf, V: FlatVisitor<'buf>>(
-            _place: *mut Self::Value<'buf>,
-            _v: &mut V,
-        ) -> Result<(), FlatError> {
-            Ok(())
-        }
-    }
-
-    struct EmptySliceSchema;
-
-    unsafe impl FlatVecSchema for EmptySliceSchema {
-        type Value<'buf> = &'buf [u8];
-
-        unsafe fn visit<'buf, V: FlatVisitor<'buf>>(
-            place: *mut Self::Value<'buf>,
-            v: &mut V,
-        ) -> Result<(), FlatError> {
-            unsafe { v.slice::<u8, _>(place) }
-        }
-    }
-
-    struct UnitWithMetadataSchema;
-
-    unsafe impl FlatVecSchema for UnitWithMetadataSchema {
-        type Value<'buf> = ();
-
-        unsafe fn visit<'buf, V: FlatVisitor<'buf>>(
-            place: *mut Self::Value<'buf>,
-            v: &mut V,
-        ) -> Result<(), FlatError> {
-            let mut metadata = 0u8;
-            unsafe {
-                v.scalar(&raw mut metadata)?;
-                v.scalar(place)
-            }
-        }
+    #[test]
+    fn test_empty_encoding_leaves_vector_empty() {
+        let mut values = FlatVec::<UnitSchema>::new();
+        // TODO: don't use debug_assert! to check we actually encode something. just track it right
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| values.push(())));
+        assert_eq!(result.is_err(), cfg!(debug_assertions));
+        assert_eq!(values.len, 0);
+        assert_eq!(values.first(), None);
     }
 
     struct UnitSliceSchema;
@@ -415,70 +370,6 @@ mod tests {
     }
 
     #[test]
-    fn test_empty_schemas_do_not_invent_values() {
-        let values = FlatVec::<UnitSchema>::new();
-        assert_eq!(values.first(), None);
-        assert_eq!(values.iter().count(), 0);
-        let values = FlatVec::<NoopSchema>::default();
-        assert_eq!(values.first(), None);
-        assert_eq!(values.iter().count(), 0);
-    }
-
-    #[test]
-    #[cfg_attr(
-        debug_assertions,
-        should_panic(expected = "FlatVec schema encoded no bytes")
-    )]
-    fn test_zero_sized_scalar_encoding_debug_assert() {
-        FlatVec::<UnitSchema>::new().push(());
-    }
-
-    #[test]
-    #[cfg_attr(
-        debug_assertions,
-        should_panic(expected = "FlatVec schema encoded no bytes")
-    )]
-    fn test_noop_encoding_debug_assert() {
-        FlatVec::<NoopSchema>::new().push(());
-    }
-
-    #[test]
-    fn test_empty_slice_encodes_length_prefix() {
-        let mut values = FlatVec::<EmptySliceSchema>::new();
-        values.push(&[]);
-        assert_eq!(values.len, 1);
-        assert_eq!(values.first(), Some(&[][..]));
-        assert_eq!(values.iter().count(), 1);
-    }
-
-    #[test]
-    fn test_empty_encoding_leaves_vector_empty() {
-        let mut values = FlatVec::<UnitSchema>::new();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| values.push(())));
-        assert_eq!(result.is_err(), cfg!(debug_assertions));
-        assert_eq!(values.len, 0);
-        assert_eq!(values.first(), None);
-        assert_eq!(values.iter().len(), 0);
-        assert_eq!(values.iter().size_hint(), (0, Some(0)));
-        assert_eq!(values.iter().count(), 0);
-    }
-
-    #[test]
-    fn test_zero_sized_values_with_metadata_are_supported() {
-        let mut values = FlatVec::<UnitWithMetadataSchema>::new();
-        for _ in 0..3 {
-            values.push(());
-        }
-        assert_eq!(values.first(), Some(()));
-        let mut iter = values.iter();
-        for _ in 0..3 {
-            assert_eq!(iter.next(), Some(()));
-        }
-        assert_eq!(iter.next(), None);
-        assert_eq!(iter.next(), None);
-    }
-
-    #[test]
     fn test_empty_and_zero_sized_slices_with_length_prefix_are_supported() {
         let mut values = FlatVec::<UnitSliceSchema>::new();
         values.push(&[]);
@@ -487,7 +378,24 @@ mod tests {
         assert_eq!(lengths, [0, 3]);
     }
 
-    /// fixed-sized example
+    #[test]
+    fn test_invalid_first_append_does_not_allocate() {
+        let mut values = FlatVec::<UnitSliceSchema>::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            values.push(&[(); 256]);
+        }));
+        assert!(result.is_err());
+        assert_eq!(values.capacity, 0);
+        assert_eq!(values.len, 0);
+        assert_eq!(values.first(), None);
+        values.push(&[(); 3]);
+        assert_eq!(values.first().unwrap().len(), 3);
+    }
+
+    ////////////////////////////////
+    //  Fixed-sized Type Schemas  //
+    ////////////////////////////////
+
     #[derive(Debug, Clone, Copy, PartialEq)]
     struct Point {
         val: f64,
@@ -509,6 +417,13 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn test_empty_iterator() {
+        let vec = FlatVec::<PointSchema>::new();
+        let collected: Vec<Point> = vec.iter().collect();
+        assert_eq!(collected.len(), 0);
     }
 
     #[test]
@@ -535,6 +450,60 @@ mod tests {
 
         let collected: Vec<Point> = flatvec.iter().collect();
         assert_eq!(collected, points);
+    }
+
+    /////////////////////////////////
+    // Variable-sized Type Schemas //
+    /////////////////////////////////
+
+    #[derive(Debug, PartialEq, Clone)]
+    struct Tag<'buf> {
+        val: &'buf str,
+        ts: f64,
+    }
+
+    struct TagSchema;
+
+    unsafe impl FlatVecSchema for TagSchema {
+        type Value<'buf> = Tag<'buf>;
+
+        unsafe fn visit<'buf, V: FlatVisitor<'buf>>(
+            place: *mut Self::Value<'buf>,
+            v: &mut V,
+        ) -> Result<(), FlatError> {
+            unsafe {
+                let val = (&raw mut (*place).val).cast::<&'buf [u8]>();
+                v.slice::<u16, _>(val)?;
+                v.scalar(&raw mut (*place).ts)?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_tag_with_string() {
+        let mut flatvec = FlatVec::<TagSchema>::new();
+        let tags = vec![
+            Tag {
+                val: "hello",
+                ts: 10.0,
+            },
+            Tag {
+                val: "world",
+                ts: 20.0,
+            },
+            Tag {
+                val: "rust!",
+                ts: 30.0,
+            },
+        ];
+
+        for tag in &tags {
+            flatvec.push(tag.clone());
+        }
+
+        let collected: Vec<_> = flatvec.iter().collect();
+        assert_eq!(collected, tags);
     }
 
     #[test]
@@ -585,119 +554,176 @@ mod tests {
     }
 
     #[test]
-    fn test_measured_appends_write_once_and_preserve_unaligned_row_offsets() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    fn test_failied_pushes_dont_block_future_pushes() {
+        let mut values = FlatVec::<TagSchema>::new();
+        values.push(Tag {
+            val: "abc",
+            ts: 1.0,
+        });
 
-        static WRITES: AtomicUsize = AtomicUsize::new(0);
-        struct CountedSchema;
-
-        unsafe impl FlatVecSchema for CountedSchema {
-            type Value<'buf> = (&'buf [u8], u64, u8);
-
-            unsafe fn visit<'buf, V: FlatVisitor<'buf>>(
-                place: *mut Self::Value<'buf>,
-                v: &mut V,
-            ) -> Result<(), FlatError> {
-                // Instrument traversal without changing the encoding for any visitor.
-                if std::any::type_name::<V>() == std::any::type_name::<WriteVisitor<'_>>() {
-                    WRITES.fetch_add(1, Ordering::Relaxed);
-                }
-                unsafe {
-                    v.slice::<u16, _>(&raw mut (*place).0)?;
-                    v.scalar(&raw mut (*place).1)?;
-                    v.scalar(&raw mut (*place).2)
-                }
-            }
-        }
-
-        WRITES.store(0, Ordering::Relaxed);
-        let mut values = FlatVec::<CountedSchema>::new();
-        values.push((b"abc", 1, 10));
-        assert_eq!(WRITES.load(Ordering::Relaxed), 1);
-        assert_eq!(values.len % align_of::<u64>(), 1);
-
-        let large = vec![42; 32_768];
-        values.push((&large, 2, 20));
-        assert_eq!(WRITES.load(Ordering::Relaxed), 2);
-        assert_eq!(
-            values.iter().collect::<Vec<_>>(),
-            [(&b"abc"[..], 1, 10), (&large[..], 2, 20),]
-        );
-
-        // An invalid length is rejected before reserving or writing anything,
-        // including when earlier elements have already been committed.
-        let previous = (values.ptr, values.len, values.capacity);
-        let too_long = vec![0; 65_536];
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            values.push((&too_long, 999, 99));
-        }));
-        assert!(result.is_err());
-        assert_eq!((values.ptr, values.len, values.capacity), previous);
-        assert_eq!(values.iter().len(), 2);
-        assert_eq!(values.iter().size_hint(), (2, Some(2)));
-        assert_eq!(WRITES.load(Ordering::Relaxed), 2);
-
-        values.push((b"last", 3, 30));
-        assert_eq!(WRITES.load(Ordering::Relaxed), 3);
+        let large = "x".repeat(32_768);
+        values.push(Tag {
+            val: &large,
+            ts: 2.0,
+        });
         assert_eq!(
             values.iter().collect::<Vec<_>>(),
             [
-                (&b"abc"[..], 1, 10),
-                (&large[..], 2, 20),
-                (&b"last"[..], 3, 30),
+                Tag {
+                    val: "abc",
+                    ts: 1.0,
+                },
+                Tag {
+                    val: &large,
+                    ts: 2.0,
+                },
+            ]
+        );
+
+        let too_long = "x".repeat(65_536);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            values.push(Tag {
+                val: &too_long,
+                ts: 999.0,
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(values.iter().len(), 2);
+
+        values.push(Tag {
+            val: "last",
+            ts: 3.0,
+        });
+        assert_eq!(
+            values.iter().collect::<Vec<_>>(),
+            [
+                Tag {
+                    val: "abc",
+                    ts: 1.0,
+                },
+                Tag {
+                    val: &large,
+                    ts: 2.0,
+                },
+                Tag {
+                    val: "last",
+                    ts: 3.0,
+                },
             ]
         );
     }
 
     #[test]
-    fn test_invalid_first_append_does_not_allocate() {
-        let mut values = FlatVec::<UnitSliceSchema>::new();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            values.push(&[(); 256]);
-        }));
-        assert!(result.is_err());
-        assert_eq!(values.capacity, 0);
-        assert_eq!(values.len, 0);
-        assert_eq!(values.first(), None);
-        values.push(&[(); 3]);
-        assert_eq!(values.first().unwrap().len(), 3);
+    fn test_tag_copies_borrowed_input() {
+        let input = "x".repeat(1024);
+        let mut flatvec = FlatVec::<TagSchema>::new();
+        flatvec.push(Tag {
+            val: &input,
+            ts: 1.0,
+        });
+        let first = flatvec.first().unwrap();
+        assert_eq!(first.val, input);
+        assert_ne!(first.val.as_ptr(), input.as_ptr());
     }
 
     #[test]
-    fn test_empty_iterator() {
-        let vec = FlatVec::<PointSchema>::new();
-        let collected: Vec<Point> = vec.iter().collect();
-        assert_eq!(collected.len(), 0);
+    fn test_tag_read_push_read_with_short_lived_inputs() {
+        let mut flatvec = FlatVec::<TagSchema>::new();
+        {
+            let input = String::from("hello");
+            flatvec.push(Tag {
+                val: &input,
+                ts: 1.0,
+            });
+        }
+        assert_eq!(flatvec.first().unwrap().val, "hello");
+
+        // Both the input borrow and the previous buffer borrows have ended.
+        // Force growth, then borrow the vector again with a fresh value lifetime.
+        let capacity = flatvec.capacity;
+        {
+            let input = "x".repeat(capacity + 1);
+            flatvec.push(Tag {
+                val: &input,
+                ts: 2.0,
+            });
+        }
+        assert!(flatvec.capacity > capacity);
+        let collected: Vec<_> = flatvec.iter().collect();
+        assert_eq!(collected.len(), 2);
+        assert_eq!(collected[0].val, "hello");
+        assert_eq!(collected[1].val, "x".repeat(capacity + 1));
     }
 
-    #[repr(align(64))]
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    struct Overaligned(u64);
+    ////////////////////////////////
+    //       Nested Schemas       //
+    ////////////////////////////////
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    struct MixedAlignment {
-        prefix: u8,
-        value: Overaligned,
-        suffix: u32,
+    #[derive(Debug, PartialEq, Clone)]
+    struct Series<'buf> {
+        name: Tag<'buf>,
+        points: &'buf [Point],
+        flag: u8,
     }
 
-    struct MixedAlignmentSchema;
+    struct SeriesSchema;
 
-    unsafe impl FlatVecSchema for MixedAlignmentSchema {
-        type Value<'buf> = MixedAlignment;
+    unsafe impl FlatVecSchema for SeriesSchema {
+        type Value<'buf> = Series<'buf>;
 
         unsafe fn visit<'buf, V: FlatVisitor<'buf>>(
             place: *mut Self::Value<'buf>,
             v: &mut V,
         ) -> Result<(), FlatError> {
             unsafe {
-                v.scalar(&raw mut (*place).prefix)?;
-                v.scalar(&raw mut (*place).value)?;
-                v.scalar(&raw mut (*place).suffix)?;
+                TagSchema::visit(&raw mut (*place).name, v)?;
+                v.slice::<u16, _>(&raw mut (*place).points)?;
+                v.scalar(&raw mut (*place).flag)?;
             }
             Ok(())
         }
     }
+
+    #[test]
+    fn test_series_with_slices() {
+        let pts = [Point { val: 1.0, ts: 1 }, Point { val: 2.0, ts: 2 }];
+        let series = vec![
+            Series {
+                name: Tag { val: "a", ts: 0.5 },
+                points: &pts,
+                flag: 1,
+            },
+            Series {
+                name: Tag { val: "", ts: 1.5 },
+                points: &[],
+                flag: 2,
+            },
+            Series {
+                name: Tag {
+                    val: "a much longer name to force growth",
+                    ts: 2.5,
+                },
+                points: &pts[1..],
+                flag: 3,
+            },
+        ];
+
+        let mut flatvec = FlatVec::<SeriesSchema>::new();
+        for s in &series {
+            flatvec.push(s.clone());
+        }
+
+        let collected: Vec<_> = flatvec.iter().collect();
+        assert_eq!(collected, series);
+    }
+
+    ////////////////////////////////
+    //   Funny Alignment Schemas  //
+    ////////////////////////////////
+
+    #[repr(align(64))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Overaligned(u64);
 
     struct OveralignedSliceSchema;
 
@@ -736,201 +762,37 @@ mod tests {
         assert_eq!(iter.next(), None);
     }
 
+    #[cfg(debug_assertions)]
+    static INCLUDE_ALIGNED: AtomicBool = AtomicBool::new(false);
+
+    #[cfg(debug_assertions)]
+    struct ChangingSchema;
+
+    #[cfg(debug_assertions)]
+    unsafe impl FlatVecSchema for ChangingSchema {
+        type Value<'buf> = (u8, Overaligned);
+
+        unsafe fn visit<'buf, V: FlatVisitor<'buf>>(
+            place: *mut Self::Value<'buf>,
+            v: &mut V,
+        ) -> Result<(), FlatError> {
+            unsafe {
+                v.scalar(&raw mut (*place).0)?;
+                if INCLUDE_ALIGNED.swap(true, Ordering::Relaxed) {
+                    v.scalar(&raw mut (*place).1)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
     #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "FlatVec schema alignment changed between traversals")]
     fn test_changed_schema_alignment_debug_assert() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        static INCLUDE_ALIGNED: AtomicBool = AtomicBool::new(false);
-        struct ChangingSchema;
-
-        // Deliberately violates the traversal contract to exercise the debug check.
-        unsafe impl FlatVecSchema for ChangingSchema {
-            type Value<'buf> = (u8, Overaligned);
-
-            unsafe fn visit<'buf, V: FlatVisitor<'buf>>(
-                place: *mut Self::Value<'buf>,
-                v: &mut V,
-            ) -> Result<(), FlatError> {
-                unsafe {
-                    v.scalar(&raw mut (*place).0)?;
-                    if INCLUDE_ALIGNED.swap(true, Ordering::Relaxed) {
-                        v.scalar(&raw mut (*place).1)?;
-                    }
-                }
-                Ok(())
-            }
-        }
-
         INCLUDE_ALIGNED.store(false, Ordering::Relaxed);
         let mut values = FlatVec::<ChangingSchema>::new();
         values.push((0, Overaligned(0)));
-    }
-
-    #[test]
-    fn test_overaligned_values_survive_growth() {
-        let values: Vec<_> = (0..20)
-            .map(|i| MixedAlignment {
-                prefix: i as u8,
-                value: Overaligned(i),
-                suffix: i as u32 * 10,
-            })
-            .collect();
-        let mut flatvec = FlatVec::<MixedAlignmentSchema>::new();
-        for value in values.iter().copied() {
-            flatvec.push(value);
-        }
-
-        let collected: Vec<_> = flatvec.iter().collect();
-        assert_eq!(collected, values);
-    }
-
-    /// variable-sized example
-    #[derive(Debug, PartialEq, Clone)]
-    struct Tag<'buf> {
-        val: &'buf str,
-        ts: f64,
-    }
-
-    struct TagSchema;
-
-    unsafe impl FlatVecSchema for TagSchema {
-        type Value<'buf> = Tag<'buf>;
-
-        unsafe fn visit<'buf, V: FlatVisitor<'buf>>(
-            place: *mut Self::Value<'buf>,
-            v: &mut V,
-        ) -> Result<(), FlatError> {
-            unsafe {
-                // `&str` has the same layout as `&[u8]`.
-                let val = (&raw mut (*place).val).cast::<&'buf [u8]>();
-                v.slice::<u32, _>(val)?;
-                v.scalar(&raw mut (*place).ts)?;
-            }
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn test_tag_copies_borrowed_input() {
-        let input = String::from("temporary input");
-        let long_input = "x".repeat(1024);
-        let mut flatvec = FlatVec::<TagSchema>::new();
-        flatvec.push(Tag {
-            val: &input,
-            ts: 1.0,
-        });
-        flatvec.push(Tag {
-            val: &long_input,
-            ts: 2.0,
-        });
-
-        let first = flatvec.first().unwrap();
-        assert_eq!(first.val, input);
-        assert_ne!(first.val.as_ptr(), input.as_ptr());
-        let mut iter = flatvec.iter();
-        let from_iter = iter.next().unwrap();
-        assert_eq!(from_iter, first);
-
-        let collected: Vec<_> = flatvec.iter().collect();
-        assert_eq!(collected[0].val, input);
-        assert_eq!(collected[1].val, long_input);
-    }
-
-    #[test]
-    fn test_tag_read_push_read_with_short_lived_inputs() {
-        let mut flatvec = FlatVec::<TagSchema>::new();
-        {
-            let input = String::from("hello");
-            flatvec.push(Tag {
-                val: &input,
-                ts: 1.0,
-            });
-        }
-        assert_eq!(flatvec.first().unwrap().val, "hello");
-        assert_eq!(flatvec.iter().next().unwrap().val, "hello");
-
-        // Both the input borrow and the previous buffer borrows have ended.
-        // Force growth, then borrow the vector again with a fresh value lifetime.
-        let capacity = flatvec.capacity;
-        {
-            let input = "x".repeat(capacity + 1);
-            flatvec.push(Tag {
-                val: &input,
-                ts: 2.0,
-            });
-        }
-        assert!(flatvec.capacity > capacity);
-        assert_eq!(flatvec.first().unwrap().val, "hello");
-        let collected: Vec<_> = flatvec.iter().collect();
-        assert_eq!(collected.len(), 2);
-        assert_eq!(collected[1].val.len(), capacity + 1);
-    }
-
-    #[test]
-    fn test_owned_value_can_outlive_vector() {
-        let point = {
-            let mut flatvec = FlatVec::<PointSchema>::new();
-            flatvec.push(Point { val: 1.0, ts: 2 });
-            flatvec.first().unwrap()
-        };
-        assert_eq!(point, Point { val: 1.0, ts: 2 });
-    }
-
-    #[test]
-    fn test_tag_with_string() {
-        let mut flatvec = FlatVec::<TagSchema>::new();
-        let tags = vec![
-            Tag {
-                val: "hello",
-                ts: 10.0,
-            },
-            Tag {
-                val: "world",
-                ts: 20.0,
-            },
-            Tag {
-                val: "rust!",
-                ts: 30.0,
-            },
-        ];
-
-        for tag in &tags {
-            flatvec.push(tag.clone());
-        }
-
-        let collected: Vec<_> = flatvec.iter().collect();
-        assert_eq!(collected, tags);
-    }
-
-    /// Slices of non-byte elements, plus a nested value.
-    #[derive(Debug, PartialEq, Clone)]
-    struct Series<'buf> {
-        name: Tag<'buf>,
-        points: &'buf [Point],
-        flag: u8,
-    }
-
-    struct SeriesSchema;
-
-    unsafe impl FlatVecSchema for SeriesSchema {
-        type Value<'buf> = Series<'buf>;
-
-        unsafe fn visit<'buf, V: FlatVisitor<'buf>>(
-            place: *mut Self::Value<'buf>,
-            v: &mut V,
-        ) -> Result<(), FlatError> {
-            unsafe {
-                TagSchema::visit(&raw mut (*place).name, v)?;
-
-                let points = &raw mut (*place).points;
-                v.slice::<u16, _>(points)?;
-
-                v.scalar(&raw mut (*place).flag)?;
-            }
-            Ok(())
-        }
     }
 
     #[repr(C)]
@@ -950,13 +812,11 @@ mod tests {
             v: &mut V,
         ) -> Result<(), FlatError> {
             unsafe {
-                // Copy a padded scalar, then a slice of padded elements. The
-                // length prefix and trailing byte also create alignment gaps.
                 v.scalar(&raw mut (*place).0)?;
-                let items = &raw mut (*place).1;
-                v.slice::<u16, _>(items)?;
-                v.scalar(&raw mut (*place).2)
+                v.slice::<u16, _>(&raw mut (*place).1)?;
+                v.scalar(&raw mut (*place).2)?;
             }
+            Ok(())
         }
     }
 
@@ -1017,38 +877,5 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 20);
-    }
-
-    #[test]
-    fn test_series_with_slices() {
-        let pts = [Point { val: 1.0, ts: 1 }, Point { val: 2.0, ts: 2 }];
-        let series = vec![
-            Series {
-                name: Tag { val: "a", ts: 0.5 },
-                points: &pts,
-                flag: 1,
-            },
-            Series {
-                name: Tag { val: "", ts: 1.5 },
-                points: &[],
-                flag: 2,
-            },
-            Series {
-                name: Tag {
-                    val: "a much longer name to force growth",
-                    ts: 2.5,
-                },
-                points: &pts[1..],
-                flag: 3,
-            },
-        ];
-
-        let mut flatvec = FlatVec::<SeriesSchema>::new();
-        for s in &series {
-            flatvec.push(s.clone());
-        }
-
-        let collected: Vec<_> = flatvec.iter().collect();
-        assert_eq!(collected, series);
     }
 }

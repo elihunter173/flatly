@@ -3,9 +3,6 @@ mod measure;
 mod read;
 mod write;
 
-#[cfg(test)]
-mod tests;
-
 pub use align::AlignOfVisitor;
 pub use measure::MeasureVisitor;
 pub use read::ReadVisitor;
@@ -103,4 +100,4 @@ macro_rules! impl_flat_len {
         }
     )*};
 }
-impl_flat_len!(u8, u16, u32, u64, usize);
+impl_flat_len!(u8, u16, u32, u64, u128, usize);

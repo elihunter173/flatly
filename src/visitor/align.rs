@@ -42,3 +42,30 @@ impl<'buf> FlatVisitor<'buf> for AlignOfVisitor {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::mem::{MaybeUninit, align_of};
+
+    use crate::visitor::FlatVisitor;
+
+    use super::AlignOfVisitor;
+
+    #[test]
+    fn test_slice_alignment_includes_length_and_elements_without_reading_place() {
+        // Neither the slice reference nor any elements are initialized.
+        let mut bytes = MaybeUninit::<&[u8]>::uninit();
+        let mut visitor = AlignOfVisitor::new();
+        unsafe { visitor.slice::<u64, u8>(bytes.as_mut_ptr()).unwrap() };
+        assert_eq!(visitor.alignment(), align_of::<u64>());
+
+        #[repr(align(64))]
+        #[derive(Clone, Copy)]
+        struct Aligned;
+
+        let mut elements = MaybeUninit::<&[Aligned]>::uninit();
+        let mut visitor = AlignOfVisitor::new();
+        unsafe { visitor.slice::<u8, Aligned>(elements.as_mut_ptr()).unwrap() };
+        assert_eq!(visitor.alignment(), 64);
+    }
+}

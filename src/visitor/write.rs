@@ -65,3 +65,32 @@ impl<'buf> FlatVisitor<'buf> for WriteVisitor<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::mem::MaybeUninit;
+
+    use crate::visitor::{FlatError, FlatVisitor, ReadVisitor};
+
+    use super::WriteVisitor;
+
+    #[test]
+    fn test_len_overflow() {
+        let mut long = [0u8; 300].as_slice();
+        let mut buf = [MaybeUninit::<u8>::uninit(); 512];
+        let mut writer = WriteVisitor::from_uninit_bytes(&mut buf);
+
+        let result = unsafe { writer.slice::<u8, u8>(&raw mut long) };
+        assert_eq!(result, Err(FlatError::LenOverflow));
+
+        let result = unsafe { writer.slice::<u16, u8>(&raw mut long) };
+        assert_eq!(result, Ok(()));
+
+        let mut reader = ReadVisitor::from_uninit_bytes(&buf);
+        let mut out = MaybeUninit::<&[u8]>::uninit();
+        unsafe {
+            reader.slice::<u16, u8>(out.as_mut_ptr()).unwrap();
+            assert_eq!(out.assume_init(), long);
+        }
+    }
+}

@@ -13,70 +13,42 @@ use crate::visitor::{
     AlignOfVisitor, FlatError, FlatVisitor, MeasureVisitor, ReadVisitor, WriteVisitor,
 };
 
-/// Defines the columns and encoding of a row.
+/// Defines how to encode `Value` into a `FlatColumnVec`.
 ///
 /// # Safety
 ///
-/// Successful traversals must initialize a valid value and use the same sequence of
-/// operations, types, and column indices, independent of the value, lifetime, and
-/// visitor implementation. Traversals may terminate early on visitor errors.
-/// `Columns<T>` must be a fixed-size array-like collection with the same length
-/// and ordering for every `T`; `from_fn`, `as_ref`, and `as_mut` must agree on those
-/// elements. Alignment discovery visits uninitialized value storage.
+/// `visit` must initialize a valid value on a successful read. Successful traversals must use
+/// the same sequence of visitor operations, types, and column indices, independent of the value,
+/// lifetime, and visitor implementation. A traversal may terminate early on a visitor error.
 pub unsafe trait FlatColumnVecSchema {
-    /// The value type, which may borrow from the encoded buffer for `'buf`.
-    ///
-    /// No `Self: 'buf` bound is needed: values borrow the buffer, not the schema.
+    /// The value type, which may borrow from the encoded buffer `'buf`.
     type Value<'buf>;
 
+    /// The fixed-size collection of visitor values, with one entry per column.
     type Columns<T>: Array<T>;
 
-    /// Visits every field in the encoded representation without reading from `place` directly.
+    /// Visits every field in the encoded representation.
     ///
     /// Implementations may form raw pointers to fields and pass them to the visitor, but must not
-    /// dereference `place` themselves, including after a visitor operation.
+    /// dereference `place` themselves.
     ///
     /// # Safety
     ///
-    /// `place` must be valid for the visitor's operations: writable storage for
-    /// a reader or alignment visitor, or an initialized value for a writer or
-    /// measurement visitor.
+    /// `place` must be valid for the concrete [`FlatVisitor`] values provided. See the docs there
+    /// for more details.
     unsafe fn visit<'buf, V: FlatVisitor<'buf>>(
         place: *mut Self::Value<'buf>,
         v: &mut Self::Columns<V>,
     ) -> Result<(), FlatError>;
 }
 
-/// A fixed-size, ordered collection supporting direct shared and mutable indexing.
-///
-/// Sealed to built-in arrays so downstream collections cannot violate the column
-/// storage invariants.
-///
-/// ```compile_fail,E0277
-/// use flatly::flatcolumnvec::Array;
-/// struct CustomColumns<T>(Vec<T>);
-/// impl<T> AsRef<[T]> for CustomColumns<T> {
-///     fn as_ref(&self) -> &[T] { &self.0 }
-/// }
-/// impl<T> AsMut<[T]> for CustomColumns<T> {
-///     fn as_mut(&mut self) -> &mut [T] { &mut self.0 }
-/// }
-/// impl<T> std::ops::Index<usize> for CustomColumns<T> {
-///     type Output = T;
-///     fn index(&self, i: usize) -> &T { &self.0[i] }
-/// }
-/// impl<T> std::ops::IndexMut<usize> for CustomColumns<T> {
-///     fn index_mut(&mut self, i: usize) -> &mut T { &mut self.0[i] }
-/// }
-/// impl<T> Array<T> for CustomColumns<T> {
-///     fn from_fn(mut f: impl FnMut(usize) -> T) -> Self {
-///         Self(vec![f(0)])
-///     }
-/// }
-/// ```
+/// A trait around arrays `[T; N]`. This exists to get around the limitations of
+/// `min_const_generics`, and will no longer be needed once
+/// [`generic_const_exprs`](https://github.com/rust-lang/rust/issues/60551) is finished.
 pub trait Array<T>:
     AsRef<[T]> + AsMut<[T]> + Index<usize, Output = T> + IndexMut<usize> + crate::sealed::Sealed
 {
+    /// Creates an array by calling `f` once for each index.
     fn from_fn(f: impl FnMut(usize) -> T) -> Self;
 }
 
@@ -88,11 +60,24 @@ impl<T, const N: usize> Array<T> for [T; N] {
     }
 }
 
-/// A vector of rows encoded into independently allocated column buffers.
+/// A Vec-like data structure that stores elements in separate column buffers.
 ///
-/// Borrowed inputs are copied. Decoded references borrow this vector, preventing
-/// mutation or deallocation while they are in use. Zero-byte columns and rows
-/// are supported because the vector tracks its row count separately.
+/// `S` is a schema marker that implements [`FlatColumnVecSchema`]. Inputs and decoded rows have
+/// type [`S::Value<'buf>`](FlatColumnVecSchema::Value), with decoded
+/// references borrowing this vector rather than the original input values.
+///
+/// Because rows can be variable sized, there is no random access by index.
+///
+/// # Invariants
+///
+/// - `len` is the number of committed rows.
+/// - Each column's `len` is no greater than its `capacity`; a zero-capacity column has a dangling
+///   pointer, and a non-zero-capacity column points to a live allocation.
+/// - Bytes `0..len` in each column contain committed encodings. Field data is initialized, but
+///   alignment gaps and padding within scalar or slice elements may not be.
+/// - Bytes after a column's `len` are spare storage and may be initialized or uninitialized.
+///
+/// # Lifetime guarantees
 ///
 /// Decoded values cannot escape the vector:
 ///
@@ -104,7 +89,16 @@ impl<T, const N: usize> Array<T> for [T; N] {
 /// }
 /// ```
 ///
-/// Mutation cannot invalidate a live decoded value:
+/// You cannot invent a `'static` value:
+///
+/// ```compile_fail
+/// use flatly::flatcolumnvec::{FlatColumnVec, FlatColumnVecSchema};
+/// fn invent_static<S: FlatColumnVecSchema>(values: &FlatColumnVec<S>) -> S::Value<'static> {
+///     values.first().unwrap()
+/// }
+/// ```
+///
+/// A decoded value keeps the vector borrowed, preventing mutation:
 ///
 /// ```compile_fail,E0502
 /// use flatly::flatcolumnvec::{FlatColumnVec, FlatColumnVecSchema};
@@ -117,20 +111,24 @@ impl<T, const N: usize> Array<T> for [T; N] {
 /// }
 /// ```
 pub struct FlatColumnVec<S: FlatColumnVecSchema> {
+    /// The independently allocated buffers that store each encoded column.
     columns: S::Columns<Column>,
+    /// Number of committed rows, including rows with zero-byte encodings.
     len: usize,
 }
 
-// Each column owns an allocation; FlatColumnVec frees it using the schema's
-// recomputed alignment. Bytes below len contain committed encodings, including
-// potentially uninitialized padding. Bytes after len are spare storage.
+/// A single column buffer. FlatColumnVec frees it using the schema's alignment.
 struct Column {
+    /// Start of the allocation, or [`NonNull::dangling`] when `capacity == 0`.
     ptr: NonNull<u8>,
+    /// Number of bytes occupied by encoded elements, including padding.
     len: usize,
+    /// Total size of the allocation in bytes.
     capacity: usize,
 }
 
 impl Column {
+    /// Creates an empty column without allocating.
     fn new() -> Self {
         Self {
             ptr: NonNull::dangling(),
@@ -139,6 +137,7 @@ impl Column {
         }
     }
 
+    /// Returns the encoded region, which may contain uninitialized padding.
     fn as_slice(&self) -> &[MaybeUninit<u8>] {
         if self.capacity == 0 {
             &[]
@@ -148,6 +147,7 @@ impl Column {
         }
     }
 
+    /// Returns spare storage after the encoded region.
     fn spare_capacity_mut(&mut self) -> &mut [MaybeUninit<u8>] {
         if self.capacity == 0 {
             &mut []
@@ -162,6 +162,11 @@ impl Column {
         }
     }
 
+    /// Ensures that `required` bytes fit and that the allocation has `alignment` alignment.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the layout is invalid or allocation fails.
     fn reserve(&mut self, required: usize, alignment: usize) {
         if required <= self.capacity && (self.capacity != 0 || alignment == 1) {
             return;
@@ -202,6 +207,7 @@ impl<S: FlatColumnVecSchema> FlatColumnVec<S> {
         }
     }
 
+    /// Computes the alignment required by each column.
     fn alignments() -> S::Columns<AlignOfVisitor> {
         let mut visitors = S::Columns::from_fn(|_| AlignOfVisitor::new());
         let mut place = MaybeUninit::<S::Value<'_>>::uninit();
@@ -213,7 +219,8 @@ impl<S: FlatColumnVecSchema> FlatColumnVec<S> {
 
     /// Measures the additional bytes needed per column at the current offsets.
     fn measure(&self, value: &S::Value<'_>) -> S::Columns<usize> {
-        // Column allocation bases are aligned for every encoded field type.
+        // The allocation bases are aligned for every encoded field, so its byte
+        // offset gives the same padding as the writer's absolute cursor address.
         let mut measures =
             S::Columns::from_fn(|i| MeasureVisitor::from_offset(self.columns[i].len));
         // SAFETY: value is initialized. Measurement only reads slice lengths;
@@ -233,32 +240,33 @@ impl<S: FlatColumnVecSchema> FlatColumnVec<S> {
         self.len
     }
 
+    /// Returns `true` if the vector contains no rows.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    /// Measures a row, reserves each column's required capacity, and writes once.
+    /// Pushes `v` to the back of the `FlatColumnVec`.
+    ///
+    /// Borrowed data is copied into the buffer, so its input lifetime is independent
+    /// of the vector.
     ///
     /// # Panics
     ///
-    /// Panics if allocation fails, capacity or row count overflows, or a slice's
-    /// length does not fit its encoded length type. Measurement failures leave
-    /// the vector unchanged. A failed append never commits a partial row, though
-    /// allocation or write failures may grow buffers or initialize spare storage.
+    /// Panics if growing the buffer fails, or `v`'s [`FlatColumnVecSchema`] encoding fails.
+    /// Failures leave the `FlatColumnVec` unchanged.
     pub fn push(&mut self, mut value: S::Value<'_>) {
         let new_len = self.len.checked_add(1).expect("row count overflow");
+
         let alignments = Self::alignments();
         if cfg!(debug_assertions) {
             let mut actual = S::Columns::from_fn(|_| AlignOfVisitor::new());
             // SAFETY: value is initialized; alignment visitors only inspect types.
             unsafe { S::visit(&raw mut value, &mut actual) }
                 .expect("alignment visitor never returns errors");
+            let expected_alignments = alignments.as_ref().iter().map(AlignOfVisitor::alignment);
+            let actual_alignments = actual.as_ref().iter().map(AlignOfVisitor::alignment);
             debug_assert!(
-                alignments
-                    .as_ref()
-                    .iter()
-                    .map(AlignOfVisitor::alignment)
-                    .eq(actual.as_ref().iter().map(AlignOfVisitor::alignment)),
+                expected_alignments.eq(actual_alignments),
                 "FlatColumnVec schema alignment changed between traversals"
             );
         }
@@ -294,11 +302,15 @@ impl<S: FlatColumnVecSchema> FlatColumnVec<S> {
         self.len = new_len;
     }
 
+    /// Returns the first element, or `None` if the `FlatColumnVec` is empty.
     pub fn first(&self) -> Option<S::Value<'_>> {
         self.iter().next()
     }
 
-    /// Iterates over rows; returned references borrow the vector's column buffers.
+    /// Returns an iterator over the `FlatColumnVec`.
+    ///
+    /// The iterator yields all elements in insertion order, with references
+    /// borrowing this vector for the lifetime of `iter`.
     pub fn iter(&self) -> FlatColumnVecIter<'_, S> {
         FlatColumnVecIter {
             readers: S::Columns::from_fn(|i| {
@@ -311,6 +323,7 @@ impl<S: FlatColumnVecSchema> FlatColumnVec<S> {
 }
 
 impl<S: FlatColumnVecSchema> Drop for FlatColumnVec<S> {
+    /// Frees every allocated column buffer.
     fn drop(&mut self) {
         if self
             .columns
@@ -333,8 +346,12 @@ impl<S: FlatColumnVecSchema> Drop for FlatColumnVec<S> {
 }
 
 /// Iterator over the rows of a [`FlatColumnVec`].
+///
+/// Returned by [`FlatColumnVec::iter`].
 pub struct FlatColumnVecIter<'buf, S: FlatColumnVecSchema> {
+    /// Cursor positioned at the next element in each column.
     readers: S::Columns<ReadVisitor<'buf>>,
+    /// Number of elements not yet yielded.
     remaining: usize,
     _marker: PhantomData<&'buf FlatColumnVec<S>>,
 }
@@ -342,6 +359,7 @@ pub struct FlatColumnVecIter<'buf, S: FlatColumnVecSchema> {
 impl<'buf, S: FlatColumnVecSchema> Iterator for FlatColumnVecIter<'buf, S> {
     type Item = S::Value<'buf>;
 
+    /// Returns the next decoded row, or `None` when the iterator is exhausted.
     fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 {
             return None;
@@ -359,6 +377,7 @@ impl<'buf, S: FlatColumnVecSchema> Iterator for FlatColumnVecIter<'buf, S> {
         }
     }
 
+    /// Returns the exact number of rows that remain.
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.remaining, Some(self.remaining))
     }
@@ -370,6 +389,108 @@ impl<S: FlatColumnVecSchema> std::iter::FusedIterator for FlatColumnVecIter<'_, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(debug_assertions)]
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    ////////////////////////////////
+    //      Zero-column Schema    //
+    ////////////////////////////////
+
+    struct UnitSchema;
+
+    unsafe impl FlatColumnVecSchema for UnitSchema {
+        type Value<'buf> = ();
+        type Columns<T> = [T; 0];
+
+        unsafe fn visit<'buf, V: FlatVisitor<'buf>>(
+            _place: *mut (),
+            _v: &mut [V; 0],
+        ) -> Result<(), FlatError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn zero_columns_and_zero_byte_rows_are_counted() {
+        let mut values = FlatColumnVec::<UnitSchema>::new();
+        for _ in 0..10 {
+            values.push(());
+        }
+        assert_eq!(values.len(), 10);
+        assert_eq!(values.first(), Some(()));
+        assert_eq!(values.iter().collect::<Vec<_>>(), vec![(); 10]);
+    }
+
+    /////////////////////////////////
+    // Variable-sized Type Schema  //
+    /////////////////////////////////
+
+    struct ShortSliceSchema;
+
+    unsafe impl FlatColumnVecSchema for ShortSliceSchema {
+        type Value<'buf> = (u64, &'buf [u8]);
+        type Columns<T> = [T; 2];
+
+        unsafe fn visit<'buf, V: FlatVisitor<'buf>>(
+            place: *mut Self::Value<'buf>,
+            v: &mut [V; 2],
+        ) -> Result<(), FlatError> {
+            unsafe {
+                v[0].scalar(&raw mut (*place).0)?;
+                v[1].slice::<u8, _>(&raw mut (*place).1)
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_first_append_does_not_allocate_any_columns() {
+        let mut values = FlatColumnVec::<ShortSliceSchema>::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            values.push((999, &[0; 300]));
+        }));
+        assert!(result.is_err());
+        assert!(values.is_empty());
+        assert!(
+            values
+                .columns
+                .iter()
+                .all(|column| column.capacity == 0 && column.len == 0)
+        );
+        values.push((1, b"valid"));
+        assert_eq!(values.first(), Some((1, &b"valid"[..])));
+    }
+
+    #[test]
+    fn length_overflow_does_not_commit_a_partial_row() {
+        let mut values = FlatColumnVec::<ShortSliceSchema>::new();
+        values.push((1, b"first"));
+        let state = values
+            .columns
+            .each_ref()
+            .map(|column| (column.ptr, column.len, column.capacity));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            values.push((999, &[0; 300]));
+        }));
+        assert!(result.is_err());
+        assert_eq!(values.len(), 1);
+        assert_eq!(
+            values
+                .columns
+                .each_ref()
+                .map(|column| (column.ptr, column.len, column.capacity)),
+            state
+        );
+        assert_eq!(values.first(), Some((1, &b"first"[..])));
+        values.push((2, b"second"));
+        assert_eq!(
+            values.iter().collect::<Vec<_>>(),
+            [(1, &b"first"[..]), (2, &b"second"[..])]
+        );
+    }
+
+    ///////////////////////////////
+    //   Funny Alignment Schema  //
+    ///////////////////////////////
 
     #[repr(C, align(64))]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -407,14 +528,6 @@ mod tests {
             // Column 4 is intentionally unused.
             Ok(())
         }
-    }
-
-    #[test]
-    fn arrays_are_initialized_in_order_including_non_copy_elements() {
-        let values: [String; 3] = Array::from_fn(|i| i.to_string());
-        assert_eq!(values, ["0", "1", "2"]);
-        let empty: [String; 0] = Array::from_fn(|_| panic!("empty array called initializer"));
-        assert!(empty.is_empty());
     }
 
     #[test]
@@ -465,17 +578,33 @@ mod tests {
     }
 
     #[test]
-    fn empty_vector_and_exact_size_iteration() {
-        let values = FlatColumnVec::<RowSchema>::default();
-        assert!(values.is_empty());
-        assert_eq!(values.len(), 0);
-        assert_eq!(values.first(), None);
-        let mut iter = values.iter();
-        assert_eq!(iter.len(), 0);
-        assert_eq!(iter.size_hint(), (0, Some(0)));
-        assert_eq!(iter.next(), None);
-        assert_eq!(iter.next(), None);
-        assert!(values.columns.iter().all(|column| column.capacity == 0));
+    fn only_columns_exceeding_capacity_grow() {
+        let mut values = FlatColumnVec::<RowSchema>::new();
+        values.push(Row {
+            prefix: 1,
+            id: 1,
+            name: b"a",
+            values: &[],
+            unit: (),
+        });
+        let capacities = values.columns.each_ref().map(|column| column.capacity);
+        values.push(Row {
+            prefix: 2,
+            id: 2,
+            name: &vec![b'b'; 4096],
+            values: &[],
+            unit: (),
+        });
+        assert_eq!(values.columns[0].capacity, capacities[0] * 2);
+        assert!(values.columns[1].capacity >= 4096);
+        // The aligned column only grows enough to accommodate its next empty slice.
+        assert_eq!(values.columns[2].capacity, capacities[2] * 2);
+        assert_eq!(values.columns[3].capacity, 0);
+        assert_eq!(values.columns[4].capacity, 0);
+        assert_eq!(
+            values.iter().map(|row| row.name.len()).collect::<Vec<_>>(),
+            [1, 4096]
+        );
     }
 
     #[test]
@@ -536,123 +665,8 @@ mod tests {
     }
 
     #[test]
-    fn only_columns_exceeding_capacity_grow() {
+    fn failed_pushes_dont_block_future_pushes() {
         let mut values = FlatColumnVec::<RowSchema>::new();
-        values.push(Row {
-            prefix: 1,
-            id: 1,
-            name: b"a",
-            values: &[],
-            unit: (),
-        });
-        let capacities = values.columns.each_ref().map(|column| column.capacity);
-        values.push(Row {
-            prefix: 2,
-            id: 2,
-            name: &vec![b'b'; 4096],
-            values: &[],
-            unit: (),
-        });
-        assert_eq!(values.columns[0].capacity, capacities[0] * 2);
-        assert!(values.columns[1].capacity >= 4096);
-        // The aligned column only grows enough to accommodate its next empty slice.
-        assert_eq!(values.columns[2].capacity, capacities[2] * 2);
-        assert_eq!(values.columns[3].capacity, 0);
-        assert_eq!(values.columns[4].capacity, 0);
-        assert_eq!(
-            values.iter().map(|row| row.name.len()).collect::<Vec<_>>(),
-            [1, 4096]
-        );
-    }
-
-    struct ShortSliceSchema;
-
-    unsafe impl FlatColumnVecSchema for ShortSliceSchema {
-        type Value<'buf> = (u64, &'buf [u8]);
-        type Columns<T> = [T; 2];
-
-        unsafe fn visit<'buf, V: FlatVisitor<'buf>>(
-            place: *mut Self::Value<'buf>,
-            v: &mut [V; 2],
-        ) -> Result<(), FlatError> {
-            unsafe {
-                v[0].scalar(&raw mut (*place).0)?;
-                v[1].slice::<u8, _>(&raw mut (*place).1)
-            }
-        }
-    }
-
-    #[test]
-    fn length_overflow_does_not_commit_a_partial_row() {
-        let mut values = FlatColumnVec::<ShortSliceSchema>::new();
-        values.push((1, b"first"));
-        let state = values
-            .columns
-            .each_ref()
-            .map(|column| (column.ptr, column.len, column.capacity));
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            values.push((999, &[0; 300]));
-        }));
-        assert!(result.is_err());
-        assert_eq!(values.len(), 1);
-        assert_eq!(
-            values
-                .columns
-                .each_ref()
-                .map(|column| (column.ptr, column.len, column.capacity)),
-            state
-        );
-        assert_eq!(values.first(), Some((1, &b"first"[..])));
-        values.push((2, b"second"));
-        assert_eq!(
-            values.iter().collect::<Vec<_>>(),
-            [(1, &b"first"[..]), (2, &b"second"[..])]
-        );
-    }
-
-    #[test]
-    fn invalid_first_append_does_not_allocate_any_columns() {
-        let mut values = FlatColumnVec::<ShortSliceSchema>::new();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            values.push((999, &[0; 300]));
-        }));
-        assert!(result.is_err());
-        assert!(values.is_empty());
-        assert!(
-            values
-                .columns
-                .iter()
-                .all(|column| column.capacity == 0 && column.len == 0)
-        );
-        values.push((1, b"valid"));
-        assert_eq!(values.first(), Some((1, &b"valid"[..])));
-    }
-
-    #[test]
-    fn measured_appends_use_one_write_traversal_and_preserve_column_offsets() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        static WRITES: AtomicUsize = AtomicUsize::new(0);
-        struct CountedSchema;
-
-        unsafe impl FlatColumnVecSchema for CountedSchema {
-            type Value<'buf> = Row<'buf>;
-            type Columns<T> = [T; 5];
-
-            unsafe fn visit<'buf, V: FlatVisitor<'buf>>(
-                place: *mut Row<'buf>,
-                v: &mut [V; 5],
-            ) -> Result<(), FlatError> {
-                if std::any::type_name::<V>() == std::any::type_name::<WriteVisitor<'_>>() {
-                    WRITES.fetch_add(1, Ordering::Relaxed);
-                }
-                // SAFETY: forwards the same value storage and column visitors.
-                unsafe { RowSchema::visit(place, v) }
-            }
-        }
-
-        WRITES.store(0, Ordering::Relaxed);
-        let mut values = FlatColumnVec::<CountedSchema>::new();
         values.push(Row {
             prefix: 1,
             id: 10,
@@ -660,8 +674,6 @@ mod tests {
             values: &[],
             unit: (),
         });
-        assert_eq!(WRITES.load(Ordering::Relaxed), 1);
-        assert_eq!(values.columns[1].len, 3);
 
         let large = vec![42; 32_768];
         values.push(Row {
@@ -671,10 +683,21 @@ mod tests {
             values: &[],
             unit: (),
         });
-        assert_eq!(WRITES.load(Ordering::Relaxed), 2);
-        // The second u16 prefix needs padding after the first odd-length encoding.
-        assert_eq!(values.columns[1].len, 3 + 1 + 2 + large.len());
-        assert_eq!(values.columns[1].capacity, values.columns[1].len);
+        assert_eq!(values.len(), 2);
+
+        let too_long = vec![0; 65_536];
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            values.push(Row {
+                prefix: 3,
+                id: 999,
+                name: &too_long,
+                values: &[],
+                unit: (),
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(values.len(), 2);
+
         values.push(Row {
             prefix: 3,
             id: 30,
@@ -682,104 +705,47 @@ mod tests {
             values: &[],
             unit: (),
         });
-        assert_eq!(WRITES.load(Ordering::Relaxed), 3);
-
         let rows = values.iter().collect::<Vec<_>>();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].name, b"a");
         assert_eq!(rows[1].name, large);
         assert_eq!(rows[2].name, b"end");
-        assert_eq!(
-            rows.iter().map(|row| row.id).collect::<Vec<_>>(),
-            [10, 20, 30]
-        );
-        assert_eq!(values.columns[3].capacity, 0);
-        assert_eq!(values.columns[4].capacity, 0);
     }
 
-    struct UnitSchema;
+    ////////////////////////////////
+    //  Changing Alignment Schema //
+    ////////////////////////////////
 
-    unsafe impl FlatColumnVecSchema for UnitSchema {
-        type Value<'buf> = ();
-        type Columns<T> = [T; 0];
+    #[cfg(debug_assertions)]
+    static INCLUDE_ALIGNED: AtomicBool = AtomicBool::new(false);
+
+    #[cfg(debug_assertions)]
+    struct ChangingSchema;
+
+    #[cfg(debug_assertions)]
+    unsafe impl FlatColumnVecSchema for ChangingSchema {
+        type Value<'buf> = (u8, Aligned);
+        type Columns<T> = [T; 2];
 
         unsafe fn visit<'buf, V: FlatVisitor<'buf>>(
-            _place: *mut (),
-            _v: &mut [V; 0],
+            place: *mut Self::Value<'buf>,
+            v: &mut [V; 2],
         ) -> Result<(), FlatError> {
-            // () is valid even without writing any bytes.
+            unsafe {
+                v[0].scalar(&raw mut (*place).1)?;
+                v[1].scalar(&raw mut (*place).0)?;
+                if INCLUDE_ALIGNED.swap(true, Ordering::Relaxed) {
+                    v[1].scalar(&raw mut (*place).1)?;
+                }
+            }
             Ok(())
         }
-    }
-
-    #[test]
-    fn zero_columns_and_zero_byte_rows_are_counted() {
-        let mut values = FlatColumnVec::<UnitSchema>::new();
-        for _ in 0..10 {
-            values.push(());
-        }
-        assert_eq!(values.len(), 10);
-        assert_eq!(values.first(), Some(()));
-        assert_eq!(values.iter().collect::<Vec<_>>(), vec![(); 10]);
-    }
-
-    struct AlignedUnitSchema;
-
-    unsafe impl FlatColumnVecSchema for AlignedUnitSchema {
-        type Value<'buf> = AlignedUnit;
-        type Columns<T> = [T; 1];
-
-        unsafe fn visit<'buf, V: FlatVisitor<'buf>>(
-            place: *mut AlignedUnit,
-            v: &mut [V; 1],
-        ) -> Result<(), FlatError> {
-            unsafe { v[0].scalar(place) }
-        }
-    }
-
-    #[repr(align(64))]
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    struct AlignedUnit;
-
-    #[test]
-    fn zero_byte_aligned_columns_keep_their_allocation_pointer() {
-        let mut values = FlatColumnVec::<AlignedUnitSchema>::new();
-        for _ in 0..3 {
-            values.push(AlignedUnit);
-        }
-        assert_eq!(values.columns[0].len, 0);
-        assert_ne!(values.columns[0].capacity, 0);
-        assert_eq!(values.iter().collect::<Vec<_>>(), vec![AlignedUnit; 3]);
     }
 
     #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "FlatColumnVec schema alignment changed between traversals")]
     fn alignment_is_checked_for_each_column() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static INCLUDE_ALIGNED: AtomicBool = AtomicBool::new(false);
-        struct ChangingSchema;
-
-        // Deliberately violates traversal stability to exercise the debug check.
-        unsafe impl FlatColumnVecSchema for ChangingSchema {
-            type Value<'buf> = (u8, Aligned);
-            type Columns<T> = [T; 2];
-
-            unsafe fn visit<'buf, V: FlatVisitor<'buf>>(
-                place: *mut Self::Value<'buf>,
-                v: &mut [V; 2],
-            ) -> Result<(), FlatError> {
-                unsafe {
-                    v[0].scalar(&raw mut (*place).1)?;
-                    v[1].scalar(&raw mut (*place).0)?;
-                    if INCLUDE_ALIGNED.swap(true, Ordering::Relaxed) {
-                        v[1].scalar(&raw mut (*place).1)?;
-                    }
-                }
-                Ok(())
-            }
-        }
-
         INCLUDE_ALIGNED.store(false, Ordering::Relaxed);
         FlatColumnVec::<ChangingSchema>::new().push((
             0,

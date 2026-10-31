@@ -1,16 +1,21 @@
-//! Flat, contiguous storage for variable sized values.
+//! Flat, contiguous storage for variable-sized values.
 //!
-//! `flatly` stores a sequence of values back-to-back in a single byte buffer instead of as an array
+//! This library is primarily intended for those creating bespoke data structures. [`flatly::visitor`]
+//! contains a collection of useful tools for creating such data structures that store
+//! variable-sized data contiguously. The interface is unsafe, but meant to be easy to understand.
+//! Miri is your friend.
 //!
-//! of values. A separate schema marker type defines the byte layout by implementing
-//! [`FlatVecSchema`](flatvec::FlatVecSchema). Its `Value<'buf>` associated type is what
-//! callers push and read, tying decoded borrows to the backing buffer. A single visitor
-//! traversal defines both reads and writes.
-//!
-//! This makes it possible to store variable-sized records, as a string, with no per-element heap
-//! allocation. Decoded values can also borrow directly from the buffer (for example `&'buf str`).
+//! The other modules in this crate serve primarily as examples of how to effectively use `flatly`
+//! when creating your own datastructures:
+//! - [`flatly::flatvec`]: Stores data like a `Vec` in a single resizing allocation, but flat.
+//! - [`flatly::flatcolumnvec`]: Stores data like `flatvec`, but across multiple parallel resizing
+//!   allocations.
 
-mod sealed;
+mod sealed {
+    /// Prevents downstream crates from implementing traits whose implementations should be
+    /// controlled by this crate.
+    pub trait Sealed {}
+}
 
 pub mod flatcolumnvec;
 pub mod flatvec;
