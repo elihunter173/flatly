@@ -27,6 +27,14 @@ pub trait FlatVisitor<'buf> {
     ///     unsafe { visitor.scalar(place) }
     /// }
     /// ```
+    ///
+    /// # Safety
+    ///
+    /// Readers require aligned, writable storage at `place` and valid initialized
+    /// `T` data in their input buffer. Writers require an initialized `T` at
+    /// `place` whose storage does not overlap the output buffer. Padding within
+    /// `T` may be uninitialized. Alignment and measurement visitors do not access
+    /// `place`.
     unsafe fn scalar<T: Copy + 'static>(&mut self, place: *mut T) -> Result<(), FlatError>;
 
     /// Visits a length-prefixed slice without exposing its length to the schema.
@@ -45,6 +53,15 @@ pub trait FlatVisitor<'buf> {
     ///     unsafe { visitor.slice::<u32, _>(place) }
     /// }
     /// ```
+    ///
+    /// # Safety
+    ///
+    /// Readers require aligned, writable slice-reference storage at `place` and
+    /// a valid encoded length and initialized `T` elements in their input buffer.
+    /// Writers and measurement visitors require an initialized slice reference
+    /// at `place`; writers also require its source data not to overlap their
+    /// output buffer. Element padding may be uninitialized. Alignment visitors
+    /// do not access `place`.
     unsafe fn slice<L: FlatLen, T: Copy + 'static>(
         &mut self,
         place: *mut &'buf [T],

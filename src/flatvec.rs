@@ -514,7 +514,7 @@ mod tests {
     #[test]
     fn test_push_and_first() {
         let mut vec = FlatVec::<PointSchema>::new();
-        let point = Point { val: 3.14, ts: 255 };
+        let point = Point { val: 3.5, ts: 255 };
         vec.push(point);
         let retrieved = vec.first().unwrap();
         assert_eq!(retrieved, point);
@@ -831,7 +831,6 @@ mod tests {
         assert_ne!(first.val.as_ptr(), input.as_ptr());
         let mut iter = flatvec.iter();
         let from_iter = iter.next().unwrap();
-        drop(iter);
         assert_eq!(from_iter, first);
 
         let collected: Vec<_> = flatvec.iter().collect();

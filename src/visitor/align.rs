@@ -7,6 +7,12 @@ pub struct AlignOfVisitor {
     alignment: usize,
 }
 
+impl Default for AlignOfVisitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AlignOfVisitor {
     pub fn new() -> Self {
         Self { alignment: 1 }

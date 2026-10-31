@@ -1,0 +1,30 @@
+[package]
+name = "flatly-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+flatly = { path = ".." }
+
+# Keep fuzz dependencies and build products separate from the library.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "vectors"
+path = "fuzz_targets/vectors.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "measure"
+path = "fuzz_targets/measure.rs"
+test = false
+doc = false
+bench = false
