@@ -2,6 +2,18 @@ use std::{marker::PhantomData, mem::MaybeUninit, ptr::NonNull};
 
 use super::{FlatError, FlatLen, FlatVisitor};
 
+/// Visitor that reads values from the provided `place`s and writes them to the output buffer
+/// provided at construction.
+///
+/// # Safety
+///
+/// For all methods, `place` MUST:
+///
+/// - Be valid for reads and correctly aligned.
+/// - Contain an initialized, valid value. Padding may be uninitialized.
+/// - Not overlap the output buffer. The elements of a slice must also not overlap it.
+///
+/// `place` may come from a shared reference.
 pub struct WriteVisitor<'out> {
     start: NonNull<u8>,
     end: NonNull<u8>,
@@ -9,7 +21,7 @@ pub struct WriteVisitor<'out> {
 }
 
 impl<'out> WriteVisitor<'out> {
-    pub(crate) fn from_uninit_bytes(bytes: &'out mut [MaybeUninit<u8>]) -> Self {
+    pub fn from_uninit_bytes(bytes: &'out mut [MaybeUninit<u8>]) -> Self {
         let range = bytes.as_mut_ptr_range();
         Self {
             start: NonNull::new(range.start.cast()).unwrap(),
@@ -18,7 +30,7 @@ impl<'out> WriteVisitor<'out> {
         }
     }
 
-    pub(crate) fn as_ptr(&self) -> NonNull<u8> {
+    pub fn as_ptr(&self) -> NonNull<u8> {
         self.start
     }
 

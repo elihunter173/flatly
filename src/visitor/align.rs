@@ -3,6 +3,11 @@ use std::mem::align_of;
 use super::{FlatError, FlatLen, FlatVisitor};
 
 /// Visitor that computes the largest alignment used by a `FlatVecSchema` encoding.
+///
+/// # Safety
+///
+/// There are no requirements on the `place`s passed in. `AlignOfVisitor` only uses their type
+/// information.
 pub struct AlignOfVisitor {
     alignment: usize,
 }

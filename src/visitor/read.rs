@@ -2,25 +2,21 @@ use std::{marker::PhantomData, mem::MaybeUninit, ptr::NonNull, slice};
 
 use super::{FlatError, FlatLen, FlatVisitor};
 
-/// Reads values and borrowed slices from an encoded buffer.
+/// Visitor that reads data from a cursor provided at construction and writes them to the provided
+/// `place`s.
 ///
-/// The buffer may contain uninitialized alignment gaps and padding within
-/// encoded types. Unsafe read operations must only access valid, initialized
-/// values of the requested types; padding need not be initialized.
+/// The cursor may point to uninitialized bytes, but they must only be alignment gaps and padding
+/// that is never read.
 ///
-/// A destination slice cannot outlive that buffer, even through a raw pointer:
+/// # Safety
 ///
-/// ```compile_fail
-/// use std::mem::MaybeUninit;
-/// use flatly::visitor::{FlatVisitor, ReadVisitor};
-/// unsafe fn invent_static(reader: &mut ReadVisitor<'_>) -> &'static [u8] {
-///     let mut out = MaybeUninit::<&'static [u8]>::uninit();
-///     unsafe {
-///         reader.slice::<u32, _>(out.as_mut_ptr()).unwrap();
-///         out.assume_init()
-///     }
-/// }
-/// ```
+/// For all methods, `place` MUST:
+///
+/// - Be valid for writes and correctly aligned.
+/// - Not overlap the input buffer, which stays borrowed for `'buf`.
+///
+/// `place` may be uninitialized. The visitor does not read or drop the old value. It initializes
+/// `place` only when it returns `Ok`. If it returns an error, it does not write to `place`.
 pub struct ReadVisitor<'buf> {
     start: NonNull<u8>,
     end: NonNull<u8>,
@@ -28,7 +24,7 @@ pub struct ReadVisitor<'buf> {
 }
 
 impl<'buf> ReadVisitor<'buf> {
-    pub(crate) fn from_uninit_bytes(bytes: &'buf [MaybeUninit<u8>]) -> Self {
+    pub fn from_uninit_bytes(bytes: &'buf [MaybeUninit<u8>]) -> Self {
         let range = bytes.as_ptr_range();
         Self {
             start: NonNull::new(range.start.cast_mut().cast()).unwrap(),

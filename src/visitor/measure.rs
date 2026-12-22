@@ -1,17 +1,22 @@
 use super::{FlatError, FlatLen, FlatVisitor};
 
-/// Counts encoded bytes without writing or copying payload data.
+/// Visitor that computes the number of bytes that [`super::WriteVisitor`] uses for the same values,
+/// including padding.
 ///
-/// Includes scalar padding, slice length prefixes, and slice element padding,
-/// matching [`super::WriteVisitor`]. Slice operations read the input slice's
-/// length, so slice references must be initialized; elements are not inspected.
-/// No input borrows are retained. Returns [`FlatError::LenOverflow`] if a slice
-/// length cannot fit its prefix type, or [`FlatError::InsufficientSpace`] if size
-/// arithmetic overflows. After an error, the count may include a partial encoding.
+/// Offsets are relative to a buffer base aligned to [`super::AlignOfVisitor::alignment`]. For any
+/// other base, pass its absolute address to [`Self::from_offset`].
 ///
-/// Offsets are relative to a buffer base aligned to every type visited (as
-/// determined by [`super::AlignOfVisitor`]). For another base address, pass its
-/// absolute starting address to [`Self::from_offset`] instead.
+/// After an error, the size may include a partial encoding.
+///
+/// # Safety
+///
+/// For [`slice`](FlatVisitor::slice), `place` MUST:
+///
+/// - Be valid for reads and correctly aligned.
+/// - Contain an initialized, valid slice reference. The visitor does not read the elements.
+///
+/// [`scalar`](FlatVisitor::scalar) has no requirements. The visitor does not write to `place`, so
+/// `place` may come from a shared reference.
 #[derive(Default)]
 pub struct MeasureVisitor {
     start: usize,
